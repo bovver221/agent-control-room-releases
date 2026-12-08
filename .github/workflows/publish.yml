@@ -1,0 +1,132 @@
+# Publishes a signed Agent Control Room update. Lives in the PUBLIC updates repository (copied from updates-repo/ in
+# the source repository; README.md there has the setup). Only "Run workflow" starts it, and only people with write
+# access to THIS repository (its owner) can do that. Collaborators on the private source repository can't: they
+# can change what gets built, but not sign or publish it, and they never see the key.
+#
+#   secrets.TAURI_SIGNING_PRIVATE_KEY (+ _PASSWORD)  the update key (only the `sign` job sees it)
+#   secrets.MAIN_REPO_READ_TOKEN                    fine-grained token: the source repository only, Actions: read +
+#                                                   Contents: read (only the `fetch` job sees it)
+#   vars.MAIN_REPO                                  owner/name of the private source repository
+#
+# Three jobs, each with only what it needs: fetch (read token: download + check), sign (key: no token, no network
+# besides the pinned, hash-checked `cryptography` wheel), publish (this repository's GITHUB_TOKEN: write the release).
+# No source-repository code runs here; scripts/publish_update.py is this repository's own copy.
+# Actions are pinned to commit SHAs (tag in the comment).
+name: publish
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Version to publish, e.g. v1.2.3 (the source repository's build of it must have finished)"
+        required: true
+      run_id:
+        description: "Source repository workflow run id (optional: default is the newest run that built this tag)"
+        required: false
+        default: ""
+      expect_commit:
+        description: "Commit you reviewed (optional, 7-40 hex): refuse to sign if the run built anything else"
+        required: false
+        default: ""
+
+permissions: {}
+
+concurrency:
+  group: publish
+  cancel-in-progress: false
+
+jobs:
+  fetch:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Download and check the build
+        env:
+          GH_TOKEN: ${{ secrets.MAIN_REPO_READ_TOKEN }}
+          MAIN_REPO: ${{ vars.MAIN_REPO }}
+          UPDATES_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+          RUN_ID: ${{ inputs.run_id }}
+          EXPECT_COMMIT: ${{ inputs.expect_commit }}
+        run: python3 -I scripts/publish_update.py fetch --out "$RUNNER_TEMP/checked"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: checked
+          path: ${{ runner.temp }}/checked
+          retention-days: 1
+          if-no-files-found: error
+
+  sign:
+    needs: fetch
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: checked
+          path: ${{ runner.temp }}/checked
+      # Wheels only, every file checked against the hashes in requirements.txt, no dependency resolution: no
+      # package code runs at install time, and nothing but cryptography (+ cffi, pycparser) is installed.
+      - name: Install cryptography (pinned, hash-checked)
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --disable-pip-version-check --no-input --require-hashes \
+            --only-binary :all: --no-deps -r scripts/requirements.txt
+      - name: Sign
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          UPDATES_REPO: ${{ github.repository }}
+        run: >
+          "$RUNNER_TEMP/venv/bin/python" -I scripts/publish_update.py sign
+          --checked "$RUNNER_TEMP/checked" --out "$RUNNER_TEMP/signed"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: signed
+          path: ${{ runner.temp }}/signed
+          retention-days: 1
+          if-no-files-found: error
+
+  publish:
+    needs: sign
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write   # this job only: create the release in this repository
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: signed
+          path: ${{ runner.temp }}/signed
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || { echo "::error::tag must look like v1.2.3"; exit 1; }
+          cd "$RUNNER_TEMP/signed/upload"
+          test -s latest.json
+          files=()
+          for f in *; do [ "$f" = latest.json ] || files+=("$f"); done
+          # Pre-releases (v1.2.3-rc.1) are published but never become "latest", so the app doesn't offer them.
+          kind=(--latest)
+          [[ "$TAG" == *-* ]] && kind=(--prerelease)
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${files[@]}" --repo "$REPO" --clobber
+            gh release upload "$TAG" latest.json --repo "$REPO" --clobber   # last: it points at the files above
+          else
+            gh release create "$TAG" "${files[@]}" latest.json --repo "$REPO" \
+              --title "Agent Control Room ${TAG}" --notes-file ../notes.md "${kind[@]}"
+          fi
+          echo "Published: https://github.com/${REPO}/releases/tag/${TAG}" | tee -a "$GITHUB_STEP_SUMMARY"
