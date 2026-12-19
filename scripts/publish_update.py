@@ -296,20 +296,25 @@ class SecretKey:
                                    trusted_comment(file_name, purpose=purpose, timestamp=timestamp))
 
     def sign_file(self, path: Path, file_name: str | None = None, *, purpose: str | None = None,
-                  timestamp: int | None = None) -> str:
+                  timestamp: int | None = None, version: str | None = None) -> str:
         h = hashlib.blake2b(digest_size=64)
         with path.open("rb") as f:
             for chunk in iter(lambda: f.read(MB), b""):
                 h.update(chunk)
-        return self.sign_prehashed(h.digest(), trusted_comment(file_name or path.name, purpose=purpose, timestamp=timestamp))
+        return self.sign_prehashed(h.digest(), trusted_comment(file_name or path.name, purpose=purpose, timestamp=timestamp,
+                                                               version=version))
 
 
-def trusted_comment(file_name: str, *, purpose: str | None = None, timestamp: int | None = None) -> str:
-    """`timestamp:<unix>\\tfile:<name>` like `tauri signer sign`, plus `\\tpurpose:<p>` (catalogue data requires it)."""
+def trusted_comment(file_name: str, *, purpose: str | None = None, timestamp: int | None = None,
+                    version: str | None = None) -> str:
+    """`timestamp:<unix>\\tfile:<name>` like `tauri signer sign`, plus `\\tversion:<v>` like its `--app-version` (the
+    app's updater requires it on installers: requireSignedVersion) and `\\tpurpose:<p>` (catalogue data requires it)."""
     if not re.fullmatch(r"[^\t\r\n]{1,200}", file_name):
         raise PublishError(f"bad file name for a signature: {file_name!r}")
+    if version is not None and not TAG_RE.match(f"v{version}"):
+        raise PublishError(f"bad version for a signature: {version!r}")
     t = f"timestamp:{int(time.time() if timestamp is None else timestamp)}\tfile:{file_name}"
-    return t + (f"\tpurpose:{purpose}" if purpose else "")
+    return t + (f"\tversion:{version}" if version else "") + (f"\tpurpose:{purpose}" if purpose else "")
 
 
 def load_secret_key(text: str, password: str = "") -> SecretKey:
@@ -455,7 +460,7 @@ def sign_bundle(checked: Path, out: Path, key: SecretKey, repo: str, *, timestam
         names.append(name)
         if sha256_file(up / name) != b["files"][name]["sha256"]:
             raise PublishError(f"{name} changed while it was being signed")
-        sig = key.sign_file(up / name, name, timestamp=timestamp)
+        sig = key.sign_file(up / name, name, timestamp=timestamp, version=TAG_RE.match(tag).group(1))
         put(name + ".sig", sig.encode())
         return sig
 
